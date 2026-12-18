@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#111111">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Avisos da viagem</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background:#111; color:#eee; margin:0; padding:16px; max-width:560px; margin-inline:auto; }
+  h1 { font-size:1.2rem; margin:0 0 12px; }
+  .card { background:#1c1c1e; border-radius:12px; padding:14px; margin-bottom:12px; }
+  .big { font-size:2rem; font-weight:700; }
+  .muted { color:#999; font-size:.9rem; }
+  button { font-size:1rem; padding:12px 16px; border:0; border-radius:10px; background:#2f6fed; color:#fff; margin:4px 4px 4px 0; }
+  button.sec { background:#333; }
+  button.stop { background:#c0392b; }
+  input { font-size:1rem; padding:8px; border-radius:8px; border:1px solid #444; background:#222; color:#eee; width:7rem; }
+  input.wide { width:100%; box-sizing:border-box; }
+  ul { list-style:none; padding:0; margin:0; }
+  li { display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid #2a2a2a; }
+  li.done { color:#4cd964; }
+  li.next { font-weight:700; color:#ffd60a; }
+  #banner { display:none; background:#ffd60a; color:#000; font-weight:700; font-size:1.3rem; text-align:center; padding:18px; border-radius:12px; margin-bottom:12px; }
+</style>
+</head>
+<body>
+<h1>Anápolis → Rio de Janeiro</h1>
+
+<div id="banner" role="alert"></div>
+
+<div class="card">
+  <div class="muted">Próximo ponto</div>
+  <div class="big" id="next">—</div>
+  <div class="muted" id="status">Parado. Toque em Iniciar.</div>
+</div>
+
+<div class="card">
+  <button id="start">Iniciar</button>
+  <button id="stop" class="stop" style="display:none">Parar</button>
+  <button id="test" class="sec">Testar alerta</button>
+  <button id="reset" class="sec">Reiniciar avisos</button>
+  <p class="muted">Avisar a até <input id="radius" type="number" min="10" step="10"> metros do ponto.</p>
+  <p class="muted">Mantenha esta página aberta e a tela ligada (o celular em carregamento).</p>
+</div>
+
+<div class="card">
+  <ul id="list"></ul>
+</div>
+
+<details class="card">
+  <summary>Simular posição (teste)</summary>
+  <p><input class="wide" id="sim" placeholder="-17.100134, -49.218056"></p>
+  <button id="simgo" class="sec">Simular</button>
+</details>
+
+<script>
+// [latitude, longitude, km desde Anápolis]
+const POINTS = [
+  [-16.349154, -48.933392, 0],
+  [-17.100134, -49.218056, 100],
+  [-17.941564, -49.247242, 200],
+  [-18.785677, -49.083106, 300],
+  [-19.626425, -48.847040, 400],
+  [-20.366507, -48.646870, 500],
+  [-21.224328, -48.358630, 600],
+  [-21.956432, -47.984863, 700],
+  [-22.549699, -47.373258, 800],
+  [-23.036679, -46.707708, 900],
+  [-23.257431, -45.946729, 1000],
+  [-22.785287, -45.153032, 1100],
+  [-22.450352, -44.334108, 1200],
+  [-22.731516, -43.602530, 1300],
+  [-22.804965, -43.345929, 1330],
+  [-22.819338, -43.257786, 1340],
+  [-22.875492, -43.272656, 1350],
+  [-22.928076, -43.342771, 1360],
+  [-22.956781, -43.336639, 1365],
+  [-22.972147, -43.332019, 1367],
+];
+
+const $ = id => document.getElementById(id);
+let radius = Number(localStorage.getItem('radius')) || 100;
+let done = new Set(JSON.parse(localStorage.getItem('done') || '[]'));
+let watchId = null, wakeLock = null, swReg = null, audioCtx = null, lastPos = null;
+
+$('radius').value = radius;
+$('radius').onchange = () => {
+  radius = Math.max(10, Number($('radius').value) || 100);
+  localStorage.setItem('radius', radius);
+  if (lastPos) onPosition(lastPos);
+};
+
+function distance(lat1, lon1, lat2, lon2) {
+  const R = 6371000, rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad, dLon = (lon2 - lon1) * rad;
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+// Menor distância do ponto (lat0,lon0) ao trecho percorrido entre duas leituras de GPS.
+// Garante o aviso mesmo que nenhuma leitura caia dentro do raio (a 100 km/h são ~28 m/s).
+// Ignora trechos maiores que 1 km (ex.: GPS ficou parado e voltou depois).
+function segDistance(lat1, lon1, lat2, lon2, lat0, lon0) {
+  const k = Math.PI / 180 * 6371000, c = Math.cos(lat0 * Math.PI / 180);
+  const ax = (lon1 - lon0) * k * c, ay = (lat1 - lat0) * k;
+  const bx = (lon2 - lon0) * k * c, by = (lat2 - lat0) * k;
+  const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+  if (len2 > 1e6) return Infinity;
+  const t = len2 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+  return Math.hypot(ax + t * dx, ay + t * dy);
+}
+const fmt = m => m >= 1000 ? (m / 1000).toFixed(1) + ' km' : Math.round(m) + ' m';
+const label = i => i === POINTS.length - 1 ? 'Destino (km ' + POINTS[i][2] + ')' : 'Km ' + POINTS[i][2];
+
+function beep() {
+  try {
+    if (!audioCtx) return;
+    [0, 0.3, 0.6].forEach(t => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
+      g.gain.setValueAtTime(0.3, audioCtx.currentTime + t);
+      o.start(audioCtx.currentTime + t); o.stop(audioCtx.currentTime + t + 0.2);
+    });
+  } catch (e) {}
+}
+
+function alertArrival(text) {
+  $('banner').textContent = text;
+  $('banner').style.display = 'block';
+  beep();
+  if (navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 400]);
+  if ('speechSynthesis' in window) {
+    const u = new SpeechSynthesisUtterance(text); u.lang = 'pt-BR'; speechSynthesis.speak(u);
+  }
+  try {
+    if ('Notification' in window && Notification.permission === 'granted') {
+      const opts = { body: text, tag: 'viagem', renotify: true, vibrate: [400, 200, 400] };
+      if (swReg) swReg.showNotification('Viagem', opts);
+      else new Notification('Viagem', opts);
+    }
+  } catch (e) {}
+}
+
+function onPosition(p) {
+  const prev = lastPos && (lastPos.coords || lastPos);
+  lastPos = p;
+  const { latitude: lat, longitude: lon } = p.coords || p;
+  const dists = POINTS.map(pt => distance(lat, lon, pt[0], pt[1]));
+
+  dists.forEach((d, i) => {
+    if (done.has(i)) return;
+    const closest = prev
+      ? Math.min(d, segDistance(prev.latitude, prev.longitude, lat, lon, POINTS[i][0], POINTS[i][1]))
+      : d;
+    if (closest <= radius) {
+      done.add(i);
+      localStorage.setItem('done', JSON.stringify([...done]));
+      alertArrival('Chegando perto de ' + label(i) + ' — a ' + fmt(closest));
+    }
+  });
+
+  let nextIdx = -1;
+  dists.forEach((d, i) => { if (!done.has(i) && (nextIdx < 0 || d < dists[nextIdx])) nextIdx = i; });
+  $('next').textContent = nextIdx < 0 ? 'Todos avisados' : label(nextIdx) + ' · ' + fmt(dists[nextIdx]);
+  $('status').textContent = 'Posição atualizada às ' + new Date().toLocaleTimeString('pt-BR');
+
+  $('list').innerHTML = POINTS.map((pt, i) =>
+    `<li class="${done.has(i) ? 'done' : i === nextIdx ? 'next' : ''}"><span>${done.has(i) ? '✔ ' : ''}${label(i)}</span><span>${fmt(dists[i])}</span></li>`
+  ).join('');
+}
+
+function renderEmptyList() {
+  $('list').innerHTML = POINTS.map((pt, i) =>
+    `<li class="${done.has(i) ? 'done' : ''}"><span>${done.has(i) ? '✔ ' : ''}${label(i)}</span><span>${pt[0].toFixed(3)}, ${pt[1].toFixed(3)}</span></li>`
+  ).join('');
+}
+
+// iPhone só libera a voz depois de um toque do usuário: "destrava" ao iniciar.
+function unlockSpeech() {
+  try {
+    if ('speechSynthesis' in window) {
+      const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u);
+    }
+  } catch (e) {}
+}
+
+async function keepAwake() {
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && watchId !== null) keepAwake();
+});
+
+async function start() {
+  if (!navigator.geolocation) { $('status').textContent = 'Este navegador não tem GPS.'; return; }
+  audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  unlockSpeech();
+  if ('Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+  if ('serviceWorker' in navigator && !swReg) {
+    try { swReg = await navigator.serviceWorker.register('sw.js'); await navigator.serviceWorker.ready; } catch (e) {}
+  }
+  keepAwake();
+  $('status').textContent = 'Buscando sinal de GPS…';
+  watchId = navigator.geolocation.watchPosition(onPosition,
+    err => { $('status').textContent = 'Erro de GPS: ' + err.message; },
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
+  $('start').style.display = 'none'; $('stop').style.display = '';
+}
+
+function stop() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  if (wakeLock) { wakeLock.release(); wakeLock = null; }
+  $('status').textContent = 'Parado.';
+  $('start').style.display = ''; $('stop').style.display = 'none';
+}
+
+$('start').onclick = start;
+$('stop').onclick = stop;
+$('test').onclick = async () => {
+  audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  unlockSpeech();
+  if ('Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+  alertArrival('Teste: alerta funcionando');
+};
+$('reset').onclick = () => {
+  done.clear(); localStorage.removeItem('done');
+  $('banner').style.display = 'none';
+  lastPos ? onPosition(lastPos) : (renderEmptyList(), $('next').textContent = '—');
+};
+$('simgo').onclick = () => {
+  const m = $('sim').value.match(/(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)/);
+  if (m) onPosition({ coords: { latitude: +m[1], longitude: +m[2] } });
+};
+$('banner').onclick = () => { $('banner').style.display = 'none'; };
+
+renderEmptyList();
+</script>
+</body>
+</html>
